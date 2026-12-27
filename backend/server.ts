@@ -3,7 +3,7 @@ dotenv.config();
 
 import express from 'express';
 import cookieParser from 'cookie-parser';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient, type Booking } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import path from 'path';
@@ -13,9 +13,11 @@ import {
   DAY_END_TIME,
   DAY_START_TIME,
   SLOT_INTERVAL_MINUTES,
+  OCCUPIED_BOOKING_STATUSES,
   addMinutes,
   generateTimeSteps,
   getBookingOccupancyRanges,
+  getDisplayStatusAtTime,
   isStartTimeSelectable,
   normalizeBaseSlotStatus,
   rangesOverlap,
@@ -106,6 +108,7 @@ const oauthStateCookieOptions = {
   maxAge: 1000 * 60 * 10,
 };
 const INTERACTIVE_TRANSACTION_OPTIONS = {
+  isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
   maxWait: 10_000,
   timeout: 15_000,
 };
@@ -459,6 +462,22 @@ app.disable('x-powered-by');
     ...booking,
     ...buildBookingPresentation(booking),
   });
+
+  // A booking may change while a student or administrator is choosing a new slot.
+  const updateCurrentBooking = async (
+    runner: PrismaRunner,
+    { id, status, slot_id, proposed_slot_id }: Booking,
+    data: Prisma.BookingUncheckedUpdateManyInput,
+  ) => {
+    const result = await runner.booking.updateMany({
+      where: { id, status, slot_id, proposed_slot_id }, data,
+    });
+    if (!result.count) {
+      const error = new Error('This booking changed. Refresh the schedule and try again.');
+      error.name = 'BOOKING_NOT_ACTIONABLE';
+      throw error;
+    }
+  };
 
   const assertBookingIsActionable = (
     booking: { status: string; slot: { date: string } },
@@ -834,6 +853,8 @@ app.disable('x-powered-by');
       return false;
     }
 
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') return true;
+
     const message = error.message;
     return (
       message.includes('Unable to start a transaction in the given time') ||
@@ -969,7 +990,7 @@ app.disable('x-powered-by');
       }));
 
     if (missingSlots.length > 0) {
-      await runner.appointmentSlot.createMany({ data: missingSlots });
+      await runner.appointmentSlot.createMany({ data: missingSlots, skipDuplicates: true });
     }
   };
 
@@ -1008,6 +1029,14 @@ app.disable('x-powered-by');
     };
   };
 
+  // A proposal holds only its destination, which may be on a different day or with another stylist.
+  const scheduleBookings = (date: string, stylist_id: string): Prisma.BookingWhereInput => ({
+    OR: [
+      { status: { notIn: ['CANCELLED', 'REJECTED', 'RESCHEDULE_PROPOSED'] }, slot: { is: { date, stylist_id } } },
+      { status: 'RESCHEDULE_PROPOSED', proposed_slot: { is: { date, stylist_id } } },
+    ],
+  });
+
   const buildSchedulePayload = async (date: string, stylistId: string, includePrivateDetails: boolean, runner: PrismaRunner = prisma) => {
     const [slots, bookings] = await Promise.all([
       runner.appointmentSlot.findMany({
@@ -1015,13 +1044,7 @@ app.disable('x-powered-by');
         orderBy: { time: 'asc' },
       }),
       runner.booking.findMany({
-        where: {
-          status: { notIn: ['CANCELLED', 'REJECTED'] },
-          OR: [
-            { slot: { is: { date, stylist_id: stylistId } } },
-            { proposed_slot: { is: { date, stylist_id: stylistId } } },
-          ],
-        },
+        where: scheduleBookings(date, stylistId),
         include: includePrivateDetails
           ? { slot: true, proposed_slot: true, services: true, student: true, stylist: true }
           : { slot: true, proposed_slot: true },
@@ -1048,6 +1071,8 @@ app.disable('x-powered-by');
     await ensureDaySlots(date, stylistId, runner);
     return buildSchedulePayload(date, stylistId, includePrivateDetails, runner);
   };
+
+  class SlotUnavailable extends Error {}
 
   const validateWindowAvailability = async (options: {
     runner?: PrismaRunner;
@@ -1077,7 +1102,7 @@ app.disable('x-powered-by');
     });
 
     if (!isAvailable) {
-      throw new Error('Selected time is no longer available');
+      throw new SlotUnavailable('Selected time is no longer available');
     }
 
     return slot;
@@ -1097,7 +1122,8 @@ app.disable('x-powered-by');
         excludeBookingId: options.bookingId,
       });
       return true;
-    } catch {
+    } catch (error) {
+      if (!(error instanceof SlotUnavailable)) throw error;
       return false;
     }
   };
@@ -1239,13 +1265,7 @@ app.disable('x-powered-by');
     }
 
     const bookings = await runner.booking.findMany({
-      where: {
-        status: { notIn: ['CANCELLED', 'REJECTED'] },
-        OR: [
-          { slot: { is: { date: options.date, stylist_id: options.stylistId } } },
-          { proposed_slot: { is: { date: options.date, stylist_id: options.stylistId } } },
-        ],
-      },
+      where: scheduleBookings(options.date, options.stylistId),
       include: {
         slot: true,
         proposed_slot: true,
@@ -1264,14 +1284,6 @@ app.disable('x-powered-by');
       ));
 
       if (overlapsCurrent) {
-        const shouldPreserveProposal = booking.status === 'RESCHEDULE_PROPOSED'
-          && Boolean(booking.proposed_slot_id)
-          && !overlapsProposal;
-
-        if (shouldPreserveProposal) {
-          continue;
-        }
-
         await runner.booking.update({
           where: { id: booking.id },
           data: {
@@ -1349,31 +1361,34 @@ app.disable('x-powered-by');
       }
 
       const durationMinutes = services.reduce((total, service) => total + service.duration_minutes, 0);
-      const slot = await validateWindowAvailability({
-        slotId: slot_id,
-        durationMinutes,
-      });
+      const booking = await runInteractiveTransaction(async (tx) => {
+        const slot = await validateWindowAvailability({
+          runner: tx,
+          slotId: slot_id,
+          durationMinutes,
+        });
 
-      if (slot.stylist_id !== stylist_id) {
-        throw new Error('Selected time does not belong to the chosen stylist');
-      }
+        if (slot.stylist_id !== stylist_id) {
+          throw new Error('Selected time does not belong to the chosen stylist');
+        }
 
-      const booking = await prisma.booking.create({
-        data: {
-          student_id,
-          stylist_id,
-          slot_id,
-          duration_minutes: durationMinutes,
-          status: 'PENDING',
-          services: {
-            connect: service_ids.map((id: string) => ({ id })),
+        return tx.booking.create({
+          data: {
+            student_id,
+            stylist_id,
+            slot_id,
+            duration_minutes: durationMinutes,
+            status: 'PENDING',
+            services: {
+              connect: service_ids.map((id: string) => ({ id })),
+            },
           },
-        },
-        include: {
-          slot: true,
-          services: true,
-          stylist: true,
-        },
+          include: {
+            slot: true,
+            services: true,
+            stylist: true,
+          },
+        });
       });
 
       res.json({ message: 'Booking successful', booking });
@@ -1425,12 +1440,9 @@ app.disable('x-powered-by');
         return res.status(400).json({ error: 'This booking cannot be cancelled right now.' });
       }
 
-      await prisma.booking.update({
-        where: { id: bookingId },
-        data: {
-          status: 'CANCELLED',
-          proposed_slot_id: null,
-        },
+      await updateCurrentBooking(prisma, booking, {
+        status: 'CANCELLED',
+        proposed_slot_id: null,
       });
 
       res.json({ message: 'Booking cancelled' });
@@ -1469,20 +1481,20 @@ app.disable('x-powered-by');
       }
 
       const durationMinutes = getBookingDurationMinutes(booking);
-      const newSlot = await validateWindowAvailability({
-        slotId: new_slot_id,
-        durationMinutes,
-        excludeBookingId: booking.id,
-      });
+      await runInteractiveTransaction(async (tx) => {
+        const newSlot = await validateWindowAvailability({
+          runner: tx,
+          slotId: new_slot_id,
+          durationMinutes,
+          excludeBookingId: booking.id,
+        });
 
-      await prisma.booking.update({
-        where: { id },
-        data: {
+        await updateCurrentBooking(tx, booking, {
           slot_id: new_slot_id,
           stylist_id: newSlot.stylist_id,
           status: 'RESCHEDULE_PENDING',
           proposed_slot_id: null,
-        },
+        });
       });
 
       res.json({ message: 'Rescheduled successfully' });
@@ -1526,35 +1538,34 @@ app.disable('x-powered-by');
 
       const durationMinutes = getBookingDurationMinutes(booking);
 
-      if (accept) {
-        await validateWindowAvailability({
-          slotId: booking.proposed_slot_id,
-          durationMinutes,
-          excludeBookingId: booking.id,
-        });
+      const proposal = booking.proposed_slot;
+      const result = await runInteractiveTransaction(async (tx) => {
+        if (accept) {
+          await validateWindowAvailability({
+            runner: tx,
+            slotId: proposal.id,
+            durationMinutes,
+            excludeBookingId: booking.id,
+          });
 
-        await prisma.booking.update({
-          where: { id },
-          data: {
-            slot_id: booking.proposed_slot_id,
-            stylist_id: booking.proposed_slot.stylist_id,
+          await updateCurrentBooking(tx, booking, {
+            slot_id: proposal.id,
+            stylist_id: proposal.stylist_id,
             proposed_slot_id: null,
             status: 'CONFIRMED',
-          },
+          });
+
+          return { message: 'New time accepted successfully', status: 'CONFIRMED' };
+        }
+
+        const originalSlotStillValid = await canKeepBookingWindow({
+          runner: tx,
+          slotId: booking.slot_id,
+          durationMinutes,
+          bookingId: booking.id,
         });
 
-        return res.json({ message: 'New time accepted successfully', status: 'CONFIRMED' });
-      }
-
-      const originalSlotStillValid = await canKeepBookingWindow({
-        slotId: booking.slot_id,
-        durationMinutes,
-        bookingId: booking.id,
-      });
-
-      await prisma.booking.update({
-        where: { id },
-        data: originalSlotStillValid
+        await updateCurrentBooking(tx, booking, originalSlotStillValid
           ? {
               proposed_slot_id: null,
               status: 'CONFIRMED',
@@ -1562,15 +1573,17 @@ app.disable('x-powered-by');
           : {
               proposed_slot_id: null,
               status: 'NEEDS_RESCHEDULE',
-            },
+            });
+
+        return {
+          message: originalSlotStillValid
+            ? 'Original time kept'
+            : 'Original time is no longer available. Please choose a new time.',
+          status: originalSlotStillValid ? 'CONFIRMED' : 'NEEDS_RESCHEDULE',
+        };
       });
 
-      res.json({
-        message: originalSlotStillValid
-          ? 'Original time kept'
-          : 'Original time is no longer available. Please choose a new time.',
-        status: originalSlotStillValid ? 'CONFIRMED' : 'NEEDS_RESCHEDULE',
-      });
+      res.json(result);
     } catch (error: any) {
       if (error?.name === 'BOOKING_NOT_ACTIONABLE') {
         return res.status(400).json({ error: error.message });
@@ -1720,8 +1733,10 @@ app.disable('x-powered-by');
 
     try {
       await runInteractiveTransaction(async (tx) => {
+        const restoredBookings = [];
         for (const bookingUpdate of booking_updates) {
-          await tx.booking.update({
+          restoredBookings.push(await tx.booking.update({
+            include: { services: true },
             where: { id: bookingUpdate.id },
             data: {
               status: bookingUpdate.status,
@@ -1729,19 +1744,42 @@ app.disable('x-powered-by');
               proposed_slot_id: bookingUpdate.proposed_slot_id ?? null,
               stylist_id: bookingUpdate.stylist_id,
             },
-          });
+          }));
         }
 
+        const schedules = new Map<string, Awaited<ReturnType<typeof buildSchedulePayload>>>();
         for (const slotUpdate of slot_updates) {
-          await tx.appointmentSlot.update({
+          const slot = await tx.appointmentSlot.update({
             where: { id: slotUpdate.id },
             data: { status: slotUpdate.status },
+          });
+          if (slot.status === 'UNAVAILABLE') {
+            const key = slot.date + '/' + slot.stylist_id;
+            const schedule = schedules.get(key) ?? await buildSchedulePayload(slot.date, slot.stylist_id, false, tx);
+            schedules.set(key, schedule);
+            if (getDisplayStatusAtTime(slot.time, [slot], schedule.bookings) !== 'UNAVAILABLE') {
+              throw new SlotUnavailable('A new appointment overlaps this change. Refresh the schedule.');
+            }
+          }
+        }
+        // Validate the final state after restoring both bookings and slot availability.
+        for (const update of restoredBookings) {
+          const heldSlot = update.status === 'RESCHEDULE_PROPOSED' ? update.proposed_slot_id
+            : OCCUPIED_BOOKING_STATUSES.some(status => status === update.status) ? update.slot_id : null;
+          if (!heldSlot) continue;
+          await validateWindowAvailability({
+            runner: tx,
+            slotId: heldSlot,
+            durationMinutes: getBookingDurationMinutes(update),
+            excludeBookingId: update.id,
+            skipEnsureDaySlots: true,
           });
         }
       });
 
       res.json({ message: 'Action undone successfully' });
     } catch (error) {
+      if (error instanceof SlotUnavailable) return res.status(409).json({ error: error.message });
       logServerError('Error undoing admin action', error);
       res.status(500).json({ error: 'Server error' });
     }
@@ -1751,7 +1789,7 @@ app.disable('x-powered-by');
     const { id } = req.params;
     const { status } = req.body;
 
-    if (typeof status !== 'string' || !ALLOWED_BOOKING_STATUSES.has(status)) {
+    if (!['CONFIRMED', 'REJECTED', 'NEEDS_RESCHEDULE', 'CANCELLED'].includes(status)) {
       return res.status(400).json({ error: 'Invalid booking status' });
     }
 
@@ -1782,16 +1820,16 @@ app.disable('x-powered-by');
         return res.status(400).json({ error: 'This booking cannot be cancelled right now.' });
       }
 
-      await prisma.booking.update({
-        where: { id },
-        data: {
-          status,
-          proposed_slot_id: status === 'CONFIRMED' && booking.status !== 'RESCHEDULE_PROPOSED' ? booking.proposed_slot_id : null,
-        },
+      await updateCurrentBooking(prisma, booking, {
+        status,
+        proposed_slot_id: status === 'CONFIRMED' && booking.status !== 'RESCHEDULE_PROPOSED' ? booking.proposed_slot_id : null,
       });
 
       res.json({ message: `Booking ${status.toLowerCase()}` });
     } catch (error) {
+      if (error instanceof Error && error.name === 'BOOKING_NOT_ACTIONABLE') {
+        return res.status(409).json({ error: error.message });
+      }
       res.status(500).json({ error: 'Server error' });
     }
   });
@@ -1821,18 +1859,18 @@ app.disable('x-powered-by');
       }
 
       const durationMinutes = getBookingDurationMinutes(booking);
-      await validateWindowAvailability({
-        slotId: new_slot_id,
-        durationMinutes,
-        excludeBookingId: booking.id,
-      });
+      await runInteractiveTransaction(async (tx) => {
+        await validateWindowAvailability({
+          runner: tx,
+          slotId: new_slot_id,
+          durationMinutes,
+          excludeBookingId: booking.id,
+        });
 
-      await prisma.booking.update({
-        where: { id },
-        data: {
+        await updateCurrentBooking(tx, booking, {
           proposed_slot_id: new_slot_id,
           status: 'RESCHEDULE_PROPOSED',
-        },
+        });
       });
 
       res.json({ message: 'New time proposed successfully' });

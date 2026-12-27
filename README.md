@@ -30,6 +30,17 @@ A salon booking portal built for BITS Pilani students, with a shared student/adm
    npm run dev
    ```
 
+## Test appointment concurrency
+
+Use a disposable local PostgreSQL database named `salon_test`. Set `TEST_DATABASE_URL` to its loopback connection string. For this test session only, set `DATABASE_URL` and `DIRECT_URL` to the same local value, apply the migrations above and run the following.
+
+```sh
+npm run db:generate
+npx --no-install tsx --test backend/booking.test.ts
+```
+
+The test inserts synthetic records and starts Express on a random loopback port. It holds two availability reads open together, checks that only one overlapping booking succeeds and tests the adjacent slot, rescheduling and undo. Discard the test database afterward.
+
 ## Deploying to Vercel
 
 1. Push this repository to GitHub.
